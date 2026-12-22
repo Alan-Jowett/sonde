@@ -553,9 +553,12 @@ cold-session hydration possible.
   filter. It performs two bounded parts in parallel:
   1. a seven-day discovery query using reverse-timestamp `RowKey` bounds,
      following continuation tokens until that window is complete; and
-  2. one `PartitionKey eq ...` query with `$top=1` for each previously known
-     partition. Reverse-timestamp ordering makes the first row in each
-     partition the latest row, including for long-offline partitions.
+  2. one `PartitionKey eq ...` query with `$top=1` for each partition in the
+     union of persisted known keys and the current in-memory cache's known
+     keys. Reverse-timestamp ordering makes the first row in each partition
+     the latest row, including for long-offline partitions. Including the
+     in-memory keys preserves previously discovered partitions during
+     rehydration even if an earlier `localStorage` save failed.
 - Latest-state queries use `$select` for only the fields consumed by normal
   rendering. In particular, `actualstate` hydration does not download escrow
   fields that the dashboard does not use.
@@ -566,8 +569,15 @@ cold-session hydration possible.
   still running, return the existing in-flight promise instead of starting
   duplicate Azure Table requests.
 - Subsequent refreshes issue a global delta query bounded to rows newer than
-  the watermark, merge returned rows into the latest-by-partition view, and
-  surface newly seen partitions.
+  the watermark and exhaust every continuation page before merging or
+  advancing the watermark. This prevents an unread later page from being
+  skipped permanently when an earlier page contains a newer timestamp.
+- After desired-state hydration or refresh, compare discovered actual-state
+  partitions with the desired-state cache. For each actual partition whose
+  desired state has not been checked, issue a `$top=1` desired-state query
+  and remember that partition as checked even if no desired row exists. This
+  preserves old desired configuration for a currently reporting node and
+  also covers actual partitions first discovered by a later refresh.
 - If the watermark is more than seven days old, repeat bounded discovery plus
   known-partition `$top=1` hydration instead of issuing a delta query whose
   size grows with the suspension interval.

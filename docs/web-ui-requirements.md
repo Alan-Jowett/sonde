@@ -973,10 +973,11 @@ relying on the cache for correctness.
    `$top=1` for each previously known partition. It marks the cache loaded
    only after both parts complete and derives the latest-by-partition view.
 5. When the requested time range is already covered by the cache, refreshes
-   fetch only rows newer than the cached watermark when possible and merge
-   them into the latest-by-partition view. Normal-rendering `actualstate` and
-   `desiredstate` cache retention MUST be proportional to partition count, not
-   history-row count.
+   fetch only rows newer than the cached watermark when possible, exhaust all
+   continuation pages in that delta before merging or advancing the watermark,
+   and merge them into the latest-by-partition view. Normal-rendering
+   `actualstate` and `desiredstate` cache retention MUST be proportional to
+   partition count, not history-row count.
 6. When the operator widens the requested time range beyond cached historical
    coverage, the SPA fetches only the uncovered older interval(s) needed to
    satisfy the new range before rendering.
@@ -989,8 +990,14 @@ relying on the cache for correctness.
 9. Normal-rendering latest-state queries use `$select` to request only fields
    consumed by the SPA.
 10. If the cached latest-state watermark is more than seven days old, the next
-    refresh repeats bounded discovery plus known-partition `$top=1` queries
-    instead of issuing an unbounded delta query.
+    refresh repeats bounded discovery plus `$top=1` queries for the union of
+    persisted and in-memory known partitions instead of issuing an unbounded
+    delta query. A failed partition-key save MUST NOT cause a previously
+    discovered offline partition to disappear during same-session rehydration.
+11. Desired-state rendering MUST hydrate the latest desired row for every
+    discovered actual-state partition that has not already been checked,
+    including partitions first discovered during a later refresh, even when
+    that desired row is older than the seven-day discovery window.
 
 ---
 

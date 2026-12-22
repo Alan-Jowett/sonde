@@ -94,7 +94,7 @@ and verifies one or more acceptance criteria.
 | WEB-0702 | T-WEB-0704, T-WEB-0705, T-WEB-0704b, T-WEB-0704c |
 | WEB-0703 | T-WEB-0707, T-WEB-0708, T-WEB-0709, T-WEB-0710, T-WEB-0711, T-WEB-0712, T-WEB-0707b |
 | WEB-0705 | T-WEB-0723, T-WEB-0724, T-WEB-0725, T-WEB-0726, T-WEB-0802b |
-| WEB-0706 | T-WEB-0727, T-WEB-0728, T-WEB-0729, T-WEB-0730, T-WEB-0731, T-WEB-0732, T-WEB-0733, T-WEB-0734, T-WEB-0735, T-WEB-0736, T-WEB-0737, T-WEB-0738, T-WEB-0739 |
+| WEB-0706 | T-WEB-0727, T-WEB-0728, T-WEB-0729, T-WEB-0730, T-WEB-0731, T-WEB-0732, T-WEB-0733, T-WEB-0734, T-WEB-0735, T-WEB-0736, T-WEB-0737, T-WEB-0738, T-WEB-0739, T-WEB-0740, T-WEB-0741 |
 | WEB-0704 | T-WEB-0716, T-WEB-0717, T-WEB-0718, T-WEB-0719, T-WEB-0720, T-WEB-0721, T-WEB-0722 |
 | WEB-0800 | T-WEB-0801, T-WEB-0802, T-WEB-0802b, T-WEB-0803, T-WEB-0804, T-WEB-0805, T-WEB-0806 |
 | WEB-0801 | T-WEB-0802 |
@@ -290,6 +290,8 @@ and verifies one or more acceptance criteria.
 | T-WEB-0737 | WEB-0706 | Cold-session bounded `actualstate` discovery follows Azure Table continuation tokens to completion of the seven-day window before marking the cache loaded and computing the latest-by-partition view | Unit (JS) | Pass |
 | T-WEB-0738 | WEB-0706 | Cold-session `actualstate` hydration issues no unfiltered table query; it combines seven-day discovery with `$top=1` known-partition queries, retains only latest rows, persists only known partition keys, and uses `$select` | Unit (JS) | Pass |
 | T-WEB-0739 | WEB-0706 | Cold-session `desiredstate` hydration uses bounded discovery plus known-partition `$top=1` queries, caches only latest rows, and refreshes by watermark delta without an unfiltered table query | Unit (JS) | Pass |
+| T-WEB-0740 | WEB-0706 | Latest-state delta refresh exhausts more than ten continuation pages before merging, retaining later-page updates instead of advancing the watermark past them | Unit (JS) | Pass |
+| T-WEB-0741 | WEB-0706 | Desired-state hydration fetches old desired rows for actual partitions discovered initially or during later refresh, and same-session rehydration preserves in-memory partitions when persisted keys are unavailable | Unit (JS) | Pass |
 
 ### 5.8  Environment Manager
 

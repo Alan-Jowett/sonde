@@ -564,6 +564,7 @@ function createLatestStateCache() {
     loaded: false,
     watermarkMs: null,
     latestByPartition: new Map(),
+    knownPartitionKeys: new Set(),
     inFlightRequests: new Map(),
   };
 }
@@ -1668,12 +1669,14 @@ function mergeLatestStateRowsIntoCache(cache, rows, fallbackWatermarkMs = null, 
     : (Number.isFinite(cache.watermarkMs) ? cache.watermarkMs : null);
   if (replaceLatest) {
     cache.latestByPartition = new Map();
+    cache.knownPartitionKeys = new Set();
   }
 
   for (const row of rows) {
     if (!row?.PartitionKey) {
       continue;
     }
+    cache.knownPartitionKeys.add(row.PartitionKey);
     const existingLatest = cache.latestByPartition.get(row.PartitionKey);
     if (!existingLatest || String(row.RowKey) < String(existingLatest.RowKey)) {
       cache.latestByPartition.set(row.PartitionKey, row);
@@ -1719,10 +1722,14 @@ async function fetchBoundedLatestStateRows({
   tableName,
   select,
   knownPartitionStorageKey,
+  additionalPartitionKeys = [],
   nowMs,
   queryTableFn,
 }) {
-  const knownPartitionKeys = loadKnownStatePartitionKeys(knownPartitionStorageKey);
+  const knownPartitionKeys = normalizeKnownStatePartitionKeys([
+    ...loadKnownStatePartitionKeys(knownPartitionStorageKey),
+    ...additionalPartitionKeys,
+  ]);
   const discoveryStartMs = Math.max(0, nowMs - STATE_DISCOVERY_WINDOW_MS);
   const [knownRows, discoveryRows] = await Promise.all([
     Promise.all(knownPartitionKeys.map((partitionKey) => queryTableFn(
@@ -1766,6 +1773,10 @@ async function getCachedLatestStateRows({
           tableName,
           select,
           knownPartitionStorageKey,
+          additionalPartitionKeys: [
+            ...cache.latestByPartition.keys(),
+            ...cache.knownPartitionKeys,
+          ],
           nowMs,
           queryTableFn,
         });
@@ -1773,7 +1784,7 @@ async function getCachedLatestStateRows({
           mergeLatestStateRowsIntoCache(cache, rows, nowMs, { replaceLatest: true });
           saveKnownStatePartitionKeys(
             knownPartitionStorageKey,
-            [...cache.latestByPartition.keys()],
+            [...cache.knownPartitionKeys, ...cache.latestByPartition.keys()],
           );
         }
       },
@@ -1789,13 +1800,13 @@ async function getCachedLatestStateRows({
       const rows = await queryTableFn(
         tableName,
         globalHistoryTableFilter(previousWatermarkMs, nowMs),
-        { select },
+        { requireComplete: true, select },
       );
       if (SESSION_TELEMETRY_CACHE.generation === generationAtStart) {
         mergeLatestStateRowsIntoCache(cache, rows, nowMs);
         saveKnownStatePartitionKeys(
           knownPartitionStorageKey,
-          [...cache.latestByPartition.keys()],
+          [...cache.knownPartitionKeys, ...cache.latestByPartition.keys()],
         );
       }
     });
@@ -1817,7 +1828,9 @@ async function getCachedActualStateRows(deps = {}) {
 }
 
 async function getCachedDesiredStateRows(deps = {}) {
-  return getCachedLatestStateRows({
+  ensureSessionTelemetryCacheEnvironment();
+  const generationAtStart = SESSION_TELEMETRY_CACHE.generation;
+  const desiredRows = await getCachedLatestStateRows({
     cacheName: 'desiredState',
     tableName: CONFIG.desiredStateTable,
     select: DESIRED_STATE_SELECT_FIELDS,
@@ -1825,6 +1838,52 @@ async function getCachedDesiredStateRows(deps = {}) {
     requestKind: 'desiredstate',
     deps,
   });
+
+  // A desired row can be much older than the seven-day discovery window even
+  // when its node reported today. Hydrate desired state for every discovered
+  // actual-state partition that has not already been checked, including
+  // partitions first discovered by a later actual-state refresh.
+  const actualRows = await getCachedActualStateRows(deps);
+  ensureSessionTelemetryCacheEnvironment();
+  if (SESSION_TELEMETRY_CACHE.generation !== generationAtStart) {
+    return Array.from(SESSION_TELEMETRY_CACHE.desiredState.latestByPartition.values());
+  }
+  const cache = SESSION_TELEMETRY_CACHE.desiredState;
+  const uncheckedPartitionKeys = normalizeKnownStatePartitionKeys(
+    actualRows.map((row) => row.PartitionKey),
+  ).filter((partitionKey) => (
+    !cache.latestByPartition.has(partitionKey)
+    && !cache.knownPartitionKeys.has(partitionKey)
+  ));
+  if (uncheckedPartitionKeys.length === 0) {
+    return desiredRows;
+  }
+
+  const queryTableFn = deps.queryTableFn || queryTable;
+  const requestKey = JSON.stringify({
+    kind: 'desiredstate-actual-partitions',
+    partitionKeys: uncheckedPartitionKeys,
+  });
+  await getOrStartSharedTelemetryRequest(cache.inFlightRequests, requestKey, async () => {
+    const rows = await Promise.all(uncheckedPartitionKeys.map((partitionKey) => queryTableFn(
+      CONFIG.desiredStateTable,
+      `PartitionKey eq '${escapeODataStringLiteral(partitionKey)}'`,
+      { top: 1, select: DESIRED_STATE_SELECT_FIELDS },
+    )));
+    if (SESSION_TELEMETRY_CACHE.generation === generationAtStart) {
+      for (const partitionKey of uncheckedPartitionKeys) {
+        cache.knownPartitionKeys.add(partitionKey);
+      }
+      mergeLatestStateRowsIntoCache(cache, rows.flat());
+      saveKnownStatePartitionKeys(
+        KNOWN_DESIRED_STATE_PARTITIONS_KEY,
+        [...cache.knownPartitionKeys, ...cache.latestByPartition.keys()],
+      );
+    }
+  });
+
+  ensureSessionTelemetryCacheEnvironment();
+  return Array.from(SESSION_TELEMETRY_CACHE.desiredState.latestByPartition.values());
 }
 
 function createSensorPartitionCache() {

@@ -636,7 +636,7 @@ test('fetchActualStateNodes includes nodes that appear only on later continuatio
   }
 });
 
-test('actualstate delta refresh retains bounded pagination after bounded cold-session discovery', async () => {
+test('actualstate delta refresh exhausts continuation pages after bounded cold-session discovery', async () => {
   const originalFetch = global.fetch;
   app.CONFIG.storageAccount = 'exampleacct';
   app.APP.account = { username: 'test@example.com' };
@@ -694,6 +694,7 @@ test('actualstate delta refresh retains bounded pagination after bounded cold-se
       },
       headers: {
         get(name) {
+          if (page >= 11) return null;
           if (name === 'x-ms-continuation-NextPartitionKey') return `page-${nextPage}`;
           if (name === 'x-ms-continuation-NextRowKey') return `row-${nextPage}`;
           return null;
@@ -706,10 +707,10 @@ test('actualstate delta refresh retains bounded pagination after bounded cold-se
     await app.getCachedActualStateRows({ nowFn: () => 1_500 });
     const rows = await app.getCachedActualStateRows({ nowFn: () => 2_000 });
 
-    assert.equal(urls.length, 11);
-    assert.equal(new URL(urls[10]).searchParams.get('NextPartitionKey'), 'page-10');
+    assert.equal(urls.length, 12);
+    assert.equal(new URL(urls[11]).searchParams.get('NextPartitionKey'), 'page-11');
     assert.equal(rows.some((row) => row.node_id === 'DELTA_NODE_10'), true);
-    assert.equal(rows.some((row) => row.node_id === 'DELTA_NODE_11'), false);
+    assert.equal(rows.some((row) => row.node_id === 'DELTA_NODE_11'), true);
   } finally {
     global.fetch = originalFetch;
   }
@@ -849,6 +850,23 @@ test('getCachedDesiredStateRows caches latest rows and refreshes by delta', asyn
   let phase = 'initial';
   const queryTableFn = async (tableName, filter, options) => {
     calls.push({ tableName, filter, options });
+    if (tableName === 'actualstate') {
+      if (phase === 'delta') return [];
+      return [
+        {
+          PartitionKey: 'n:long-offline',
+          RowKey: 'fffe',
+          node_id: 'LONG_OFFLINE',
+          timestamp_ms: String(nowMs - 2000),
+        },
+        {
+          PartitionKey: 'n:new-node',
+          RowKey: 'fffd',
+          node_id: 'NEW_NODE',
+          timestamp_ms: String(nowMs - 1000),
+        },
+      ];
+    }
     if (phase === 'delta') {
       return [{
         PartitionKey: 'n:new-node',
@@ -886,10 +904,11 @@ test('getCachedDesiredStateRows caches latest rows and refreshes by delta', asyn
     queryTableFn,
   });
 
-  assert.equal(calls.length, 3);
-  assert.ok(calls.every((call) => call.tableName === 'desiredstate'));
+  const desiredCalls = calls.filter((call) => call.tableName === 'desiredstate');
+  assert.equal(desiredCalls.length, 3);
   assert.ok(calls.every((call) => call.filter !== ''));
-  assert.ok(calls.every((call) => call.options.select === app.DESIRED_STATE_SELECT_FIELDS));
+  assert.ok(desiredCalls.every((call) => call.options.select === app.DESIRED_STATE_SELECT_FIELDS));
+  assert.equal(desiredCalls[2].options.requireComplete, true);
   assert.deepEqual(
     first.map((row) => row.PartitionKey).sort(),
     ['n:long-offline', 'n:new-node'],
@@ -903,6 +922,121 @@ test('getCachedDesiredStateRows caches latest rows and refreshes by delta', asyn
     JSON.parse(localStorage.getItem(app.KNOWN_DESIRED_STATE_PARTITIONS_KEY))[scope],
     ['n:long-offline', 'n:new-node'],
   );
+});
+
+test('getCachedDesiredStateRows hydrates old desired rows for discovered actual partitions', async () => {
+  app.CONFIG.storageAccount = 'exampleacct';
+  const nowMs = app.STATE_DISCOVERY_WINDOW_MS + 30 * 24 * 60 * 60 * 1000;
+  let phase = 'initial';
+  const calls = [];
+  const queryTableFn = async (tableName, filter, options) => {
+    calls.push({ tableName, filter, options });
+    if (tableName === 'actualstate') {
+      if (phase === 'later') {
+        return [{
+          PartitionKey: 'n:later-node',
+          RowKey: 'fffc',
+          node_id: 'LATER_NODE',
+          timestamp_ms: String(nowMs + 1000),
+        }];
+      }
+      return [{
+        PartitionKey: 'n:today-node',
+        RowKey: 'fffd',
+        node_id: 'TODAY_NODE',
+        timestamp_ms: String(nowMs - 1000),
+      }];
+    }
+    if (filter === "PartitionKey eq 'n:today-node'") {
+      return [{
+        PartitionKey: 'n:today-node',
+        RowKey: 'ffff',
+        node_id: 'TODAY_NODE',
+        desired_schedule_interval_s: 900,
+        timestamp_ms: '1000',
+      }];
+    }
+    if (filter === "PartitionKey eq 'n:later-node'") {
+      return [{
+        PartitionKey: 'n:later-node',
+        RowKey: 'ffff',
+        node_id: 'LATER_NODE',
+        desired_schedule_interval_s: 120,
+        timestamp_ms: '1000',
+      }];
+    }
+    return [];
+  };
+
+  const first = await app.getCachedDesiredStateRows({
+    nowFn: () => nowMs,
+    queryTableFn,
+  });
+  phase = 'later';
+  const second = await app.getCachedDesiredStateRows({
+    nowFn: () => nowMs + 2000,
+    queryTableFn,
+  });
+
+  assert.deepEqual(first.map((row) => row.PartitionKey), ['n:today-node']);
+  assert.deepEqual(
+    second.map((row) => row.PartitionKey).sort(),
+    ['n:later-node', 'n:today-node'],
+  );
+  assert.deepEqual(
+    calls
+      .filter((call) => call.tableName === 'desiredstate' && call.options.top === 1)
+      .map((call) => call.filter),
+    ["PartitionKey eq 'n:today-node'", "PartitionKey eq 'n:later-node'"],
+  );
+});
+
+test('actualstate rehydration preserves in-memory partitions if key persistence failed', async () => {
+  app.CONFIG.storageAccount = 'exampleacct';
+  const startMs = app.STATE_DISCOVERY_WINDOW_MS + 30 * 24 * 60 * 60 * 1000;
+  let phase = 'initial';
+  const calls = [];
+  const queryTableFn = async (tableName, filter, options) => {
+    calls.push({ tableName, filter, options });
+    if (filter === "PartitionKey eq 'n:old-node'") {
+      return [{
+        PartitionKey: 'n:old-node',
+        RowKey: 'ffff',
+        node_id: 'OLD_NODE',
+        timestamp_ms: String(startMs - 1000),
+      }];
+    }
+    if (phase === 'rehydrate') {
+      return [{
+        PartitionKey: 'n:new-node',
+        RowKey: 'fffd',
+        node_id: 'NEW_NODE',
+        timestamp_ms: String(startMs + app.STATE_DISCOVERY_WINDOW_MS + 1000),
+      }];
+    }
+    return [{
+      PartitionKey: 'n:old-node',
+      RowKey: 'ffff',
+      node_id: 'OLD_NODE',
+      timestamp_ms: String(startMs - 1000),
+    }];
+  };
+
+  await app.getCachedActualStateRows({ nowFn: () => startMs, queryTableFn });
+  localStorage.removeItem(app.KNOWN_ACTUAL_STATE_PARTITIONS_KEY);
+  phase = 'rehydrate';
+  const rows = await app.getCachedActualStateRows({
+    nowFn: () => startMs + app.STATE_DISCOVERY_WINDOW_MS + 2000,
+    queryTableFn,
+  });
+
+  assert.deepEqual(
+    rows.map((row) => row.PartitionKey).sort(),
+    ['n:new-node', 'n:old-node'],
+  );
+  assert.ok(calls.some((call) => (
+    call.filter === "PartitionKey eq 'n:old-node'" && call.options.top === 1
+  )));
 });
 
 test('querySensorDataRange rejects repeated continuation tokens for complete exports', async () => {

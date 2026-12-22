@@ -994,7 +994,11 @@ relying on the cache for correctness.
     persisted and in-memory known partitions instead of issuing an unbounded
     delta query. A failed partition-key save MUST NOT cause a previously
     discovered offline partition to disappear during same-session rehydration.
-11. Desired-state rendering MUST hydrate the latest desired row for every
+11. The latest-state watermark MUST represent global-query coverage, not the
+    newest row returned by a partial partition query. Known-partition and
+    supplemental `$top=1` rows newer than the completed global query MUST be
+    retained without advancing the watermark past undiscovered updates.
+12. Desired-state rendering MUST hydrate the latest desired row for every
     discovered actual-state partition that has not already been checked,
     including partitions first discovered during a later refresh, even when
     that desired row is older than the seven-day discovery window.

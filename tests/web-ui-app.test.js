@@ -1039,6 +1039,166 @@ test('actualstate rehydration preserves in-memory partitions if key persistence 
   )));
 });
 
+test('bounded hydration caps watermark at discovery end when a known row is newer', async () => {
+  app.CONFIG.storageAccount = 'exampleacct';
+  const nowMs = app.STATE_DISCOVERY_WINDOW_MS + 30 * 24 * 60 * 60 * 1000;
+  const scope = JSON.stringify(['', 'exampleacct']);
+  localStorage.setItem(app.KNOWN_ACTUAL_STATE_PARTITIONS_KEY, JSON.stringify({
+    [scope]: ['n:known-node'],
+  }));
+  let phase = 'initial';
+  const calls = [];
+  const queryTableFn = async (tableName, filter, options) => {
+    calls.push({ tableName, filter, options });
+    if (phase === 'delta') {
+      return [{
+        PartitionKey: 'n:intervening-node',
+        RowKey: 'fffb',
+        node_id: 'INTERVENING_NODE',
+        timestamp_ms: String(nowMs + 1000),
+      }];
+    }
+    if (filter === "PartitionKey eq 'n:known-node'") {
+      return [{
+        PartitionKey: 'n:known-node',
+        RowKey: 'fffa',
+        node_id: 'KNOWN_NODE',
+        timestamp_ms: String(nowMs + 5000),
+      }];
+    }
+    return [{
+      PartitionKey: 'n:discovered-node',
+      RowKey: 'fffd',
+      node_id: 'DISCOVERED_NODE',
+      timestamp_ms: String(nowMs - 1000),
+    }];
+  };
+
+  const first = await app.getCachedActualStateRows({ nowFn: () => nowMs, queryTableFn });
+  assert.ok(first.some((row) => row.PartitionKey === 'n:known-node'));
+  assert.equal(app.SESSION_TELEMETRY_CACHE.actualState.watermarkMs, nowMs);
+
+  phase = 'delta';
+  const second = await app.getCachedActualStateRows({
+    nowFn: () => nowMs + 6000,
+    queryTableFn,
+  });
+  assert.ok(second.some((row) => row.PartitionKey === 'n:intervening-node'));
+  assert.equal(calls.at(-1).options.requireComplete, true);
+});
+
+test('supplemental desired-state reads preserve the global watermark', async () => {
+  app.CONFIG.storageAccount = 'exampleacct';
+  const nowMs = app.STATE_DISCOVERY_WINDOW_MS + 30 * 24 * 60 * 60 * 1000;
+  let phase = 'initial';
+  const queryTableFn = async (tableName, filter) => {
+    if (tableName === 'actualstate') {
+      if (phase === 'delta') return [];
+      return [{
+        PartitionKey: 'n:today-node',
+        RowKey: 'fffd',
+        node_id: 'TODAY_NODE',
+        timestamp_ms: String(nowMs - 1000),
+      }];
+    }
+    if (phase === 'delta') {
+      return [{
+        PartitionKey: 'n:other-node',
+        RowKey: 'fffb',
+        node_id: 'OTHER_NODE',
+        desired_schedule_interval_s: 60,
+        timestamp_ms: String(nowMs + 1000),
+      }];
+    }
+    if (filter === "PartitionKey eq 'n:today-node'") {
+      return [{
+        PartitionKey: 'n:today-node',
+        RowKey: 'fffa',
+        node_id: 'TODAY_NODE',
+        desired_schedule_interval_s: 900,
+        timestamp_ms: String(nowMs + 5000),
+      }];
+    }
+    return [{
+      PartitionKey: 'n:existing-node',
+      RowKey: 'fffc',
+      node_id: 'EXISTING_NODE',
+      desired_schedule_interval_s: 120,
+      timestamp_ms: String(nowMs - 1000),
+    }];
+  };
+
+  const first = await app.getCachedDesiredStateRows({ nowFn: () => nowMs, queryTableFn });
+  assert.ok(first.some((row) => row.PartitionKey === 'n:today-node'));
+  assert.equal(app.SESSION_TELEMETRY_CACHE.desiredState.watermarkMs, nowMs - 1000);
+
+  phase = 'delta';
+  const second = await app.getCachedDesiredStateRows({
+    nowFn: () => nowMs + 6000,
+    queryTableFn,
+  });
+  assert.ok(second.some((row) => row.PartitionKey === 'n:other-node'));
+});
+
+test('desired-state caller returns rows loaded by a concurrent caller', async () => {
+  app.CONFIG.storageAccount = 'exampleacct';
+  const cache = app.SESSION_TELEMETRY_CACHE;
+  cache.desiredState.loaded = true;
+  cache.desiredState.watermarkMs = 9000;
+  cache.desiredState.latestByPartition.set('n:existing-node', {
+    PartitionKey: 'n:existing-node',
+    RowKey: 'fffc',
+    node_id: 'EXISTING_NODE',
+    timestamp_ms: '9000',
+  });
+  cache.desiredState.knownPartitionKeys.add('n:existing-node');
+  cache.actualState.loaded = true;
+  cache.actualState.watermarkMs = 9000;
+
+  let actualCallCount = 0;
+  let resolveFirstActual;
+  const firstActual = new Promise((resolve) => {
+    resolveFirstActual = resolve;
+  });
+  const actualRows = [{
+    PartitionKey: 'n:today-node',
+    RowKey: 'fffd',
+    node_id: 'TODAY_NODE',
+    timestamp_ms: '9500',
+  }];
+  const queryTableFn = async (tableName, filter) => {
+    if (tableName === 'actualstate') {
+      actualCallCount += 1;
+      return actualCallCount === 1 ? firstActual : actualRows;
+    }
+    if (filter === "PartitionKey eq 'n:today-node'") {
+      return [{
+        PartitionKey: 'n:today-node',
+        RowKey: 'ffff',
+        node_id: 'TODAY_NODE',
+        desired_schedule_interval_s: 900,
+        timestamp_ms: '1000',
+      }];
+    }
+    return [];
+  };
+
+  const firstCaller = app.getCachedDesiredStateRows({
+    nowFn: () => 10000,
+    queryTableFn,
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const secondCallerRows = await app.getCachedDesiredStateRows({
+    nowFn: () => 11000,
+    queryTableFn,
+  });
+  resolveFirstActual(actualRows);
+  const firstCallerRows = await firstCaller;
+
+  assert.ok(secondCallerRows.some((row) => row.PartitionKey === 'n:today-node'));
+  assert.ok(firstCallerRows.some((row) => row.PartitionKey === 'n:today-node'));
+});
+
 test('querySensorDataRange rejects repeated continuation tokens for complete exports', async () => {
   const originalFetch = global.fetch;
   app.CONFIG.storageAccount = 'exampleacct';

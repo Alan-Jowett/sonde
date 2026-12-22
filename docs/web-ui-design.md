@@ -572,6 +572,11 @@ cold-session hydration possible.
   the watermark and exhaust every continuation page before merging or
   advancing the watermark. This prevents an unread later page from being
   skipped permanently when an earlier page contains a newer timestamp.
+- The watermark is capped at the completed global query's end time.
+  Known-partition and supplemental `$top=1` reads may return concurrent
+  writes newer than that end time; those rows are retained, but they do not
+  advance the watermark because partial reads do not establish global
+  coverage of the intervening interval.
 - After desired-state hydration or refresh, compare discovered actual-state
   partitions with the desired-state cache. For each actual partition whose
   desired state has not been checked, issue a `$top=1` desired-state query

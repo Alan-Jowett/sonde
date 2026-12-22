@@ -17,6 +17,40 @@ const CONFIG = {
 const ENV_STORAGE_KEY = 'sonde_environments';
 const ENV_ACTIVE_KEY = 'sonde_active_environment';
 const LEGACY_SERIES_OVERRIDES_KEY = 'sonde_series_overrides';
+const KNOWN_ACTUAL_STATE_PARTITIONS_KEY = 'sonde_known_actualstate_partitions';
+const KNOWN_DESIRED_STATE_PARTITIONS_KEY = 'sonde_known_desiredstate_partitions';
+const STATE_DISCOVERY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const ACTUAL_STATE_SELECT_FIELDS = [
+  'PartitionKey',
+  'RowKey',
+  'node_id',
+  'battery_mv',
+  'wake_rssi_dbm',
+  'firmware_version',
+  'firmware_abi_version',
+  'observed_schedule_interval_s',
+  'observed_current_program_hash',
+  'observed_assigned_program_hash',
+  'timestamp_ms',
+  'x25519_public_key',
+  'master_key_epoch',
+  'master_key_id',
+  'rotation_in_progress',
+  'gateway_version',
+  'modem_firmware_version',
+  'channel',
+].join(',');
+const DESIRED_STATE_SELECT_FIELDS = [
+  'PartitionKey',
+  'RowKey',
+  'node_id',
+  'desired_schedule_interval_s',
+  'desired_assigned_program_hash',
+  'timestamp_ms',
+  'rotation_payload',
+  'submitted_epoch',
+  'channel',
+].join(',');
 const SENSOR_VIEW_MODES = new Set(['graph', 'table']);
 const SENSOR_TIME_RANGES = new Set(['1h', '24h', '7d']);
 const BLOCKED_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -525,17 +559,22 @@ const APP = {
   rotationFormOpen: null, // gateway ID when rotation form is expanded (WEB-1002)
 };
 
+function createLatestStateCache() {
+  return {
+    loaded: false,
+    watermarkMs: null,
+    latestByPartition: new Map(),
+    knownPartitionKeys: new Set(),
+    inFlightRequests: new Map(),
+  };
+}
+
 function createSessionTelemetryCache() {
   return {
     generation: 0,
     environmentName: null,
-    actualState: {
-      loaded: false,
-      watermarkMs: null,
-      rowsByKey: new Map(),
-      latestByPartition: new Map(),
-      inFlightRequests: new Map(),
-    },
+    actualState: createLatestStateCache(),
+    desiredState: createLatestStateCache(),
     sensorDataByPartition: new Map(),
     sensorDataInFlightRequests: new Map(),
   };
@@ -545,13 +584,8 @@ const SESSION_TELEMETRY_CACHE = createSessionTelemetryCache();
 
 function clearSessionTelemetryCache() {
   SESSION_TELEMETRY_CACHE.generation += 1;
-  SESSION_TELEMETRY_CACHE.actualState = {
-    loaded: false,
-    watermarkMs: null,
-    rowsByKey: new Map(),
-    latestByPartition: new Map(),
-    inFlightRequests: new Map(),
-  };
+  SESSION_TELEMETRY_CACHE.actualState = createLatestStateCache();
+  SESSION_TELEMETRY_CACHE.desiredState = createLatestStateCache();
   SESSION_TELEMETRY_CACHE.sensorDataByPartition = new Map();
   SESSION_TELEMETRY_CACHE.sensorDataInFlightRequests = new Map();
 }
@@ -1523,7 +1557,7 @@ async function fetchJson(url, options) {
   return payload;
 }
 
-async function queryTable(tableName, filter, { top, requireComplete = false, maxPages } = {}) {
+async function queryTable(tableName, filter, { top, select, requireComplete = false, maxPages } = {}) {
   const token = await getToken();
   let allEntities = [];
   let nextPartitionKey = null;
@@ -1537,6 +1571,7 @@ async function queryTable(tableName, filter, { top, requireComplete = false, max
     const url = new URL(tableQueryUrl(tableName));
     if (filter) url.searchParams.set('$filter', filter);
     if (top != null) url.searchParams.set('$top', String(top));
+    if (select) url.searchParams.set('$select', select);
     if (nextPartitionKey) {
       url.searchParams.set('NextPartitionKey', nextPartitionKey);
       if (nextRowKey) url.searchParams.set('NextRowKey', nextRowKey);
@@ -1585,21 +1620,81 @@ function globalHistoryTableFilter(startMs, endMs) {
   return `RowKey ge '${rkStart}' and RowKey le '${rkEnd}~'`;
 }
 
-function mergeActualStateRowsIntoCache(rows, fallbackWatermarkMs = null) {
-  const cache = SESSION_TELEMETRY_CACHE.actualState;
-  let maxTimestampMs = Number.isFinite(cache.watermarkMs) ? cache.watermarkMs : null;
+function knownStatePartitionsStorageScope() {
+  return JSON.stringify([getActiveEnvironmentName() || '', CONFIG.storageAccount || '']);
+}
+
+function normalizeKnownStatePartitionKeys(partitionKeys) {
+  if (!Array.isArray(partitionKeys)) {
+    return [];
+  }
+  return [...new Set(partitionKeys.filter((partitionKey) => (
+    typeof partitionKey === 'string'
+    && (partitionKey.startsWith('n:') || partitionKey.startsWith('g:'))
+  )))].sort();
+}
+
+function loadKnownStatePartitionKeys(storageKey) {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return [];
+    }
+    return normalizeKnownStatePartitionKeys(parsed[knownStatePartitionsStorageScope()]);
+  } catch {
+    return [];
+  }
+}
+
+function saveKnownStatePartitionKeys(storageKey, partitionKeys) {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    const parsed = raw ? JSON.parse(raw) : {};
+    const records = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed
+      : {};
+    records[knownStatePartitionsStorageScope()] = normalizeKnownStatePartitionKeys(partitionKeys);
+    localStorage.setItem(storageKey, JSON.stringify(records));
+  } catch {
+    // Known-partition persistence is an optimization. Bounded discovery still
+    // works when browser storage is unavailable or full.
+  }
+}
+
+function mergeLatestStateRowsIntoCache(
+  cache,
+  rows,
+  fallbackWatermarkMs = null,
+  { replaceLatest = false, maxWatermarkMs = null, preserveWatermark = false } = {},
+) {
+  let maxTimestampMs = replaceLatest
+    ? null
+    : (Number.isFinite(cache.watermarkMs) ? cache.watermarkMs : null);
+  if (replaceLatest) {
+    cache.latestByPartition = new Map();
+    cache.knownPartitionKeys = new Set();
+  }
 
   for (const row of rows) {
-    cache.rowsByKey.set(tableRowIdentity(row), row);
-
+    if (!row?.PartitionKey) {
+      continue;
+    }
+    cache.knownPartitionKeys.add(row.PartitionKey);
     const existingLatest = cache.latestByPartition.get(row.PartitionKey);
     if (!existingLatest || String(row.RowKey) < String(existingLatest.RowKey)) {
       cache.latestByPartition.set(row.PartitionKey, row);
     }
 
     const timestampMs = parseTelemetryTimestampMs(row.timestamp_ms);
-    if (timestampMs != null && (maxTimestampMs == null || timestampMs > maxTimestampMs)) {
-      maxTimestampMs = timestampMs;
+    if (!preserveWatermark && timestampMs != null) {
+      const watermarkCandidateMs = maxWatermarkMs == null
+        ? timestampMs
+        : Math.min(timestampMs, maxWatermarkMs);
+      if (maxTimestampMs == null || watermarkCandidateMs > maxTimestampMs) {
+        maxTimestampMs = watermarkCandidateMs;
+      }
     }
   }
 
@@ -1633,45 +1728,178 @@ function getOrStartSharedTelemetryRequest(registry, requestKey, createRequest) {
   return promise;
 }
 
-async function getCachedActualStateRows(deps = {}) {
+async function fetchBoundedLatestStateRows({
+  tableName,
+  select,
+  knownPartitionStorageKey,
+  additionalPartitionKeys = [],
+  nowMs,
+  queryTableFn,
+}) {
+  const knownPartitionKeys = normalizeKnownStatePartitionKeys([
+    ...loadKnownStatePartitionKeys(knownPartitionStorageKey),
+    ...additionalPartitionKeys,
+  ]);
+  const discoveryStartMs = Math.max(0, nowMs - STATE_DISCOVERY_WINDOW_MS);
+  const [knownRows, discoveryRows] = await Promise.all([
+    Promise.all(knownPartitionKeys.map((partitionKey) => queryTableFn(
+      tableName,
+      `PartitionKey eq '${escapeODataStringLiteral(partitionKey)}'`,
+      { top: 1, select },
+    ))),
+    queryTableFn(
+      tableName,
+      globalHistoryTableFilter(discoveryStartMs, nowMs),
+      { requireComplete: true, select },
+    ),
+  ]);
+  return [...knownRows.flat(), ...discoveryRows];
+}
+
+async function getCachedLatestStateRows({
+  cacheName,
+  tableName,
+  select,
+  knownPartitionStorageKey,
+  requestKind,
+  deps = {},
+}) {
   ensureSessionTelemetryCacheEnvironment();
-  const cache = SESSION_TELEMETRY_CACHE.actualState;
+  const cache = SESSION_TELEMETRY_CACHE[cacheName];
   const queryTableFn = deps.queryTableFn || queryTable;
   const nowFn = deps.nowFn || Date.now;
   const nowMs = nowFn();
   const generationAtStart = SESSION_TELEMETRY_CACHE.generation;
+  const needsBoundedHydration = !cache.loaded
+    || !Number.isFinite(cache.watermarkMs)
+    || nowMs - cache.watermarkMs > STATE_DISCOVERY_WINDOW_MS;
 
-  if (!cache.loaded) {
-    await getOrStartSharedTelemetryRequest(cache.inFlightRequests, 'initial-full-scan', async () => {
-      const rows = await queryTableFn(CONFIG.actualStateTable, '', { requireComplete: true });
-      if (SESSION_TELEMETRY_CACHE.generation === generationAtStart) {
-        mergeActualStateRowsIntoCache(rows, nowMs);
-      }
-    });
-    ensureSessionTelemetryCacheEnvironment();
-    return Array.from(SESSION_TELEMETRY_CACHE.actualState.rowsByKey.values());
-  }
-
-  if (Number.isFinite(cache.watermarkMs) && nowMs >= cache.watermarkMs) {
+  if (needsBoundedHydration) {
+    await getOrStartSharedTelemetryRequest(
+      cache.inFlightRequests,
+      `${requestKind}-bounded-discovery`,
+      async () => {
+        const rows = await fetchBoundedLatestStateRows({
+          tableName,
+          select,
+          knownPartitionStorageKey,
+          additionalPartitionKeys: [
+            ...cache.latestByPartition.keys(),
+            ...cache.knownPartitionKeys,
+          ],
+          nowMs,
+          queryTableFn,
+        });
+        if (SESSION_TELEMETRY_CACHE.generation === generationAtStart) {
+          mergeLatestStateRowsIntoCache(cache, rows, nowMs, {
+            replaceLatest: true,
+            maxWatermarkMs: nowMs,
+          });
+          saveKnownStatePartitionKeys(
+            knownPartitionStorageKey,
+            [...cache.knownPartitionKeys, ...cache.latestByPartition.keys()],
+          );
+        }
+      },
+    );
+  } else if (nowMs >= cache.watermarkMs) {
     const previousWatermarkMs = cache.watermarkMs;
     const requestKey = JSON.stringify({
-      kind: 'actualstate-delta',
+      kind: `${requestKind}-delta`,
       startMs: previousWatermarkMs,
       endMs: nowMs,
     });
     await getOrStartSharedTelemetryRequest(cache.inFlightRequests, requestKey, async () => {
       const rows = await queryTableFn(
-        CONFIG.actualStateTable,
+        tableName,
         globalHistoryTableFilter(previousWatermarkMs, nowMs),
+        { requireComplete: true, select },
       );
       if (SESSION_TELEMETRY_CACHE.generation === generationAtStart) {
-        mergeActualStateRowsIntoCache(rows, nowMs);
+        mergeLatestStateRowsIntoCache(cache, rows, nowMs, { maxWatermarkMs: nowMs });
+        saveKnownStatePartitionKeys(
+          knownPartitionStorageKey,
+          [...cache.knownPartitionKeys, ...cache.latestByPartition.keys()],
+        );
       }
     });
   }
 
   ensureSessionTelemetryCacheEnvironment();
-  return Array.from(SESSION_TELEMETRY_CACHE.actualState.rowsByKey.values());
+  return Array.from(SESSION_TELEMETRY_CACHE[cacheName].latestByPartition.values());
+}
+
+async function getCachedActualStateRows(deps = {}) {
+  return getCachedLatestStateRows({
+    cacheName: 'actualState',
+    tableName: CONFIG.actualStateTable,
+    select: ACTUAL_STATE_SELECT_FIELDS,
+    knownPartitionStorageKey: KNOWN_ACTUAL_STATE_PARTITIONS_KEY,
+    requestKind: 'actualstate',
+    deps,
+  });
+}
+
+async function getCachedDesiredStateRows(deps = {}) {
+  ensureSessionTelemetryCacheEnvironment();
+  const generationAtStart = SESSION_TELEMETRY_CACHE.generation;
+  await getCachedLatestStateRows({
+    cacheName: 'desiredState',
+    tableName: CONFIG.desiredStateTable,
+    select: DESIRED_STATE_SELECT_FIELDS,
+    knownPartitionStorageKey: KNOWN_DESIRED_STATE_PARTITIONS_KEY,
+    requestKind: 'desiredstate',
+    deps,
+  });
+
+  // A desired row can be much older than the seven-day discovery window even
+  // when its node reported today. Hydrate desired state for every discovered
+  // actual-state partition that has not already been checked, including
+  // partitions first discovered by a later actual-state refresh.
+  const actualRows = await getCachedActualStateRows(deps);
+  ensureSessionTelemetryCacheEnvironment();
+  if (SESSION_TELEMETRY_CACHE.generation !== generationAtStart) {
+    return Array.from(SESSION_TELEMETRY_CACHE.desiredState.latestByPartition.values());
+  }
+  const cache = SESSION_TELEMETRY_CACHE.desiredState;
+  const uncheckedPartitionKeys = normalizeKnownStatePartitionKeys(
+    actualRows.map((row) => row.PartitionKey),
+  ).filter((partitionKey) => (
+    !cache.latestByPartition.has(partitionKey)
+    && !cache.knownPartitionKeys.has(partitionKey)
+  ));
+  if (uncheckedPartitionKeys.length === 0) {
+    // Another caller may have completed supplemental hydration while this
+    // caller awaited actual-state refresh. Return the current cache rather
+    // than this caller's older desired-state snapshot.
+    return Array.from(cache.latestByPartition.values());
+  }
+
+  const queryTableFn = deps.queryTableFn || queryTable;
+  const requestKey = JSON.stringify({
+    kind: 'desiredstate-actual-partitions',
+    partitionKeys: uncheckedPartitionKeys,
+  });
+  await getOrStartSharedTelemetryRequest(cache.inFlightRequests, requestKey, async () => {
+    const rows = await Promise.all(uncheckedPartitionKeys.map((partitionKey) => queryTableFn(
+      CONFIG.desiredStateTable,
+      `PartitionKey eq '${escapeODataStringLiteral(partitionKey)}'`,
+      { top: 1, select: DESIRED_STATE_SELECT_FIELDS },
+    )));
+    if (SESSION_TELEMETRY_CACHE.generation === generationAtStart) {
+      for (const partitionKey of uncheckedPartitionKeys) {
+        cache.knownPartitionKeys.add(partitionKey);
+      }
+      mergeLatestStateRowsIntoCache(cache, rows.flat(), null, { preserveWatermark: true });
+      saveKnownStatePartitionKeys(
+        KNOWN_DESIRED_STATE_PARTITIONS_KEY,
+        [...cache.knownPartitionKeys, ...cache.latestByPartition.keys()],
+      );
+    }
+  });
+
+  ensureSessionTelemetryCacheEnvironment();
+  return Array.from(SESSION_TELEMETRY_CACHE.desiredState.latestByPartition.values());
 }
 
 function createSensorPartitionCache() {
@@ -1842,7 +2070,7 @@ async function renderDashboard() {
   try {
     const [actualRows, desiredRows] = await Promise.all([
       getCachedActualStateRows(),
-      queryTable(CONFIG.desiredStateTable, ''),
+      getCachedDesiredStateRows(),
     ]);
 
     // Separate gateway and node rows (WEB-1001).
@@ -2034,7 +2262,7 @@ async function renderDesiredState() {
   try {
     const [programs, desiredRows, actualRows] = await Promise.all([
       listPrograms(),
-      queryTable(CONFIG.desiredStateTable, ''),
+      getCachedDesiredStateRows(),
       getCachedActualStateRows(),
     ]);
 
@@ -4569,7 +4797,13 @@ if (typeof module !== 'undefined' && module.exports) {
     querySensorDataRange,
     queryTable,
     getCachedActualStateRows,
+    getCachedDesiredStateRows,
     getCachedSensorDataRows,
+    ACTUAL_STATE_SELECT_FIELDS,
+    DESIRED_STATE_SELECT_FIELDS,
+    KNOWN_ACTUAL_STATE_PARTITIONS_KEY,
+    KNOWN_DESIRED_STATE_PARTITIONS_KEY,
+    STATE_DISCOVERY_WINDOW_MS,
     buildEnvironmentExportData,
     activateEnvironmentState,
     clearSessionTelemetryCache,

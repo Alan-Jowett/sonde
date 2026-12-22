@@ -45,10 +45,12 @@ deploy/web-ui/
 
 ## 4. Node Dashboard (WEB-0100)
 
-- Queries `actualstate` Azure Table via REST API.
-- When the dashboard performs a broad initial node-discovery read, it follows
-  Azure Table continuation tokens until the requested discovery scope is
-  exhausted before deduplicating node partitions.
+- Queries latest `actualstate` rows via the session telemetry cache (§10.6).
+- Cold-session discovery is bounded to the most recent seven days and is
+  combined with `$top=1` queries for previously known partitions. It never
+  downloads the complete append-only `actualstate` history. Continuation
+  tokens are followed until the bounded discovery window is exhausted before
+  deduplicating node partitions.
 - Groups entities by `PartitionKey` (one per node), displays most recent row (smallest `RowKey` due to reverse-timestamp ordering).
 - Cross-references `desiredstate` table to compute divergence indicators:
   - **Program divergence**: When a desired-state row exists for the node, divergence is flagged if the desired program hash differs from the actual current program hash. Missing, null, or empty `desired_assigned_program_hash` is treated as "no program desired" — so a node that still reports a current program hash is diverged until it confirms clearing. When no desired-state row exists at all, program divergence is not flagged (node is unmanaged).
@@ -99,9 +101,11 @@ new Azure table.
 
 - Form: Node ID (dropdown), Schedule Interval (number, seconds), Program Hash (dropdown from `programs` table).
 - **Node ID dropdown (WEB-0206):** The Node ID field is a `<select>` populated from nodes that have reported actual state (i.e., rows in the `actualstate` table, deduplicated via `latestByPartition`). A placeholder `<option>` prompts the operator to select a node. Free-text entry is not supported — only nodes known to the gateway appear; arbitrary node IDs cannot be entered or submitted.
-- The backing `actualstate` discovery read for the dropdown follows Azure Table
-  continuation tokens until the active discovery scope is exhausted before the
-  options are derived, so later pages cannot silently hide live nodes.
+- The backing `actualstate` discovery read uses the bounded seven-day window
+  plus known-partition `$top=1` queries from §10.6. Continuation tokens are
+  followed until the bounded window is exhausted before options are derived,
+  so later pages cannot silently hide recently reporting nodes, while known
+  long-offline nodes remain selectable.
 - **Auto-populate on selection (WEB-0206, WEB-0207):** When the operator selects a node, the Schedule Interval and Program Hash fields are pre-populated. The latest row per node is used (same `latestByPartition` dedup as the dashboard). Priority order:
   1. **Existing desired state** for the selected node (latest row from `desiredstate` table) — `desired_schedule_interval_s` and `desired_assigned_program_hash`.
   2. **Last reported actual state** — `observed_schedule_interval_s` and `observed_assigned_program_hash`.
@@ -515,12 +519,14 @@ display state.
 
 Normal rendering paths share a session-scoped in-memory telemetry cache. The
 cache is an optimization layer over Azure Tables; it does not change rendered
-semantics, does not become a new source of truth, and is not persisted to
-`localStorage`.
+semantics and does not become a new source of truth. Cached telemetry rows are
+not persisted to `localStorage`; only known latest-state partition keys are
+persisted, scoped by environment name and storage account, to make bounded
+cold-session hydration possible.
 
 **Scope:**
-- Applies to normal rendering and discovery paths that read `actualstate` or
-  `sensordata`:
+- Applies to normal rendering and discovery paths that read `actualstate`,
+  `desiredstate`, or `sensordata`:
   - Dashboard latest-state rendering
   - Desired State node discovery / node dropdown population
   - Sensor Data graph/table rendering
@@ -534,28 +540,54 @@ semantics, does not become a new source of truth, and is not persisted to
 - Switching environments discards or fully isolates cached telemetry from the
   previous environment before the new environment renders.
 
-**ActualState cache model:**
-- Maintain an in-memory row map keyed by `PartitionKey + "|" + RowKey`.
-- Maintain a derived latest-row map keyed by `PartitionKey` for fast node and
-  gateway lookups.
-- Maintain a global watermark representing the newest `actualstate` history row
-  already incorporated into the cache.
+**Latest-state cache model (`actualstate` and `desiredstate`):**
+- Maintain only a latest-row map keyed by `PartitionKey`. Historical rows
+  returned by a discovery or delta query are reduced into this map and then
+  discarded, so retained memory is proportional to partition count rather
+  than append-only history size.
+- Maintain a global watermark representing the newest history row already
+  incorporated into the cache.
 - Maintain an in-flight request registry keyed by the active environment and
-  normalized `actualstate` request scope (initial full scan vs. bounded delta
-  refresh window).
-- Initial session hydration may query `actualstate` broadly enough to discover
-  the current node set.
-- While that broad hydration is in progress, follow Azure Table continuation
-  tokens until the requested discovery scope is complete before marking the
-  cache loaded or deriving the global latest-by-partition view.
-- If another consumer requests the same `actualstate` scope while that fetch is
-  still running, return the existing in-flight promise instead of starting a
-  second Azure Table request.
-- Subsequent refreshes issue a global `actualstate` delta query bounded to rows
-  newer than the watermark, merge returned rows into the row map, update the
-  per-partition latest-row view, and surface newly seen node partitions.
-- Remove the in-flight entry when the shared request settles so later refreshes
-  can observe newer bounds or retry failures.
+  normalized request scope (bounded discovery vs. bounded delta refresh).
+- Cold-session hydration MUST NOT query either append-only table without a
+  filter. It performs two bounded parts in parallel:
+  1. a seven-day discovery query using reverse-timestamp `RowKey` bounds,
+     following continuation tokens until that window is complete; and
+  2. one `PartitionKey eq ...` query with `$top=1` for each partition in the
+     union of persisted known keys and the current in-memory cache's known
+     keys. Reverse-timestamp ordering makes the first row in each partition
+     the latest row, including for long-offline partitions. Including the
+     in-memory keys preserves previously discovered partitions during
+     rehydration even if an earlier `localStorage` save failed.
+- Latest-state queries use `$select` for only the fields consumed by normal
+  rendering. In particular, `actualstate` hydration does not download escrow
+  fields that the dashboard does not use.
+- After successful hydration or delta refresh, persist the resulting known
+  partition-key set under an environment/storage-account-scoped
+  `localStorage` record. Telemetry row contents are not persisted.
+- If another consumer requests the same latest-state scope while hydration is
+  still running, return the existing in-flight promise instead of starting
+  duplicate Azure Table requests.
+- Subsequent refreshes issue a global delta query bounded to rows newer than
+  the watermark and exhaust every continuation page before merging or
+  advancing the watermark. This prevents an unread later page from being
+  skipped permanently when an earlier page contains a newer timestamp.
+- The watermark is capped at the completed global query's end time.
+  Known-partition and supplemental `$top=1` reads may return concurrent
+  writes newer than that end time; those rows are retained, but they do not
+  advance the watermark because partial reads do not establish global
+  coverage of the intervening interval.
+- After desired-state hydration or refresh, compare discovered actual-state
+  partitions with the desired-state cache. For each actual partition whose
+  desired state has not been checked, issue a `$top=1` desired-state query
+  and remember that partition as checked even if no desired row exists. This
+  preserves old desired configuration for a currently reporting node and
+  also covers actual partitions first discovered by a later refresh.
+- If the watermark is more than seven days old, repeat bounded discovery plus
+  known-partition `$top=1` hydration instead of issuing a delta query whose
+  size grows with the suspension interval.
+- Remove the in-flight entry when the shared request settles so later
+  refreshes can observe newer bounds or retry failures.
 
 **SensorData cache model:**
 - Maintain per-partition row maps keyed by `PartitionKey + "|" + RowKey`.
@@ -587,8 +619,9 @@ semantics, does not become a new source of truth, and is not persisted to
   all metrics that reference the same node partitions.
 
 **Correctness constraints:**
-- Cache merges deduplicate by stable Azure Table row identity
-  (`PartitionKey`, `RowKey`).
+- Latest-state merges keep the lexicographically smallest reverse-timestamp
+  `RowKey` per `PartitionKey`; sensor-data merges deduplicate by stable Azure
+  Table row identity (`PartitionKey`, `RowKey`).
 - Delta refresh must not drop newer rows that arrive after the previous render.
 - Failed in-flight requests are not retained as satisfied cache entries; later
   callers must be able to retry the Azure query.
@@ -910,14 +943,11 @@ against the gateway actual-state row.
 
 ### 13.4 Azure Table Integration
 
-- Gateway ACTUAL_STATE read:
-  `GET /actualstate?$filter=PartitionKey ge 'g:' and PartitionKey lt 'g;'`
-  The SPA uses `latestByPartition` to select the latest row per gateway
-  partition (lexicographically smallest reverse-timestamp `RowKey`).
-  This returns all gateway history rows; `latestByPartition` deduplicates
-  to one row per gateway.
-- Gateway discovery query:
-  `GET /actualstate?$filter=PartitionKey ge 'g:' and PartitionKey lt 'g;'`
+- Gateway ACTUAL_STATE rows are obtained through the bounded latest-state
+  cache in §10.6 and filtered to partitions whose `PartitionKey` starts with
+  `g:`. The cache retains the latest row per gateway partition
+  (lexicographically smallest reverse-timestamp `RowKey`) without downloading
+  complete gateway history.
 - DESIRED_STATE write:
   `POST /desiredstate` with `rotation_payload` serialized as `Edm.Binary`
   and `submitted_epoch` as `Edm.Int64` (set to the gateway's current
@@ -1283,6 +1313,7 @@ Dashboards are stored as part of each environment's configuration:
 
 | Date | Author | Description |
 |------|--------|-------------|
+| 2026-12-22 | Muse | Replaced unbounded latest-state hydration with seven-day discovery, persisted known-partition `$top=1` lookups, latest-only retention, `$select`, and cached `desiredstate` rows. |
 | 2026-06-25 | evolve skill | Specified bottom-positioned legends for Sensor Data and dashboard charts to keep chart content visually separated from surrounding headers. |
 | 2026-06-18 | evolve skill | Extended §10.6 session telemetry cache design with in-flight request registries and consumer coalescing rules for duplicate cold-session Azure reads. |
 | 2026-06-18 | evolve skill | Added §10.6 session telemetry cache design and updated dashboard metric data-fetching to use shared in-memory coverage-aware telemetry reuse. |

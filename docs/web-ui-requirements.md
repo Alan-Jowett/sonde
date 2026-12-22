@@ -106,10 +106,14 @@ Table. Each node is represented by the most recent row per `PartitionKey`
 2. Nodes are deduplicated to one row per `PartitionKey` (latest only).
 3. Nodes are sorted alphabetically by `node_id`.
 4. An empty table displays "No node state found."
-5. When the active discovery scope spans multiple Azure Table continuation
-   pages, the initial `actualstate` load follows continuation tokens until that
-   discovery scope is exhausted before determining which node partitions are
-   present.
+5. Cold-session node discovery MUST NOT download the complete append-only
+   `actualstate` history. It combines a bounded seven-day discovery window
+   with `$top=1` latest-row queries for previously known node/gateway
+   partitions, so long-offline known nodes remain visible without making load
+   time proportional to total history size.
+6. When the bounded discovery window spans multiple Azure Table continuation
+   pages, the initial load follows continuation tokens until that window is
+   exhausted before determining which newly reporting partitions are present.
 
 ---
 
@@ -318,8 +322,9 @@ nodes that have reported actual state. Arbitrary node IDs MUST NOT be accepted.
 
 1. The Node ID field is a `<select>` element (not a text input).
 2. Options are populated from the `actualstate` table, deduplicated to one per
-   `PartitionKey`, after the active discovery scope has consumed all Azure
-   Table continuation pages needed to enumerate the currently reporting nodes.
+   `PartitionKey`, using bounded seven-day discovery plus `$top=1` queries for
+   previously known partitions. The dropdown MUST NOT require downloading the
+   complete `actualstate` history.
 3. A placeholder option ("Select a node…") is shown by default and is not submittable.
 4. Free-text entry is not supported.
 
@@ -938,34 +943,41 @@ self-hosted SPA updates.
 
 **Description:**
 The SPA MUST maintain a session-scoped in-memory telemetry cache for normal
-rendering paths that consume `actualstate` or `sensordata`. The cache exists
-only for the current page session, reuses overlapping reads across tabs, and
-refreshes by fetching only uncached rows when possible. It MUST also coalesce
-identical in-flight session reads so concurrent consumers await one Azure Table
-request instead of issuing duplicates. Historical export actions remain
-completeness-first direct Azure Table queries rather than relying on the cache
-for correctness.
+rendering paths that consume `actualstate`, `desiredstate`, or `sensordata`.
+The cache exists only for the current page session, reuses overlapping reads
+across tabs, and refreshes by fetching only uncached rows when possible. It
+MUST also coalesce identical in-flight session reads so concurrent consumers
+await one shared in-flight operation instead of issuing duplicates. Historical export
+actions remain completeness-first direct Azure Table queries rather than
+relying on the cache for correctness.
 
 **Acceptance criteria:**
 
 1. The cache lifetime is limited to the current page session; cached telemetry
-   is NOT written to `localStorage` and is NOT included in environment
-   export/import data.
+   rows are NOT written to `localStorage` and are NOT included in environment
+   export/import data. The SPA MAY persist only known `actualstate` and
+   `desiredstate` partition keys, scoped by environment and storage account,
+   so later sessions can fetch each known partition's latest row directly.
 2. Within a single active environment, overlapping normal-rendering reads from
    Dashboard, Desired State node discovery, Sensor Data, and Dashboards reuse
-   shared cached `actualstate` / `sensordata` rows instead of issuing redundant
-   network fetches for unchanged data.
-3. If multiple normal-rendering consumers request the same `actualstate` scope
-   or the same `sensordata` partition/range/options while the first request is
-   still in flight, the SPA issues exactly one Azure Table request for that
-   scope and shares the in-flight result across those consumers.
-4. During cold-session `actualstate` hydration for broad node discovery, the
-   SPA follows Azure Table continuation tokens until the requested discovery
-   scope is complete before marking that scope loaded and deriving the cache's
-   latest-by-partition view.
+   shared cached `actualstate`, `desiredstate`, and `sensordata` rows instead
+   of issuing redundant network fetches for unchanged data.
+3. If multiple normal-rendering consumers request the same latest-state scope
+   or the same `sensordata` partition/range/options while the first operation
+   is still in flight, the SPA shares that single in-flight operation and its
+   result across those consumers instead of starting duplicate work.
+4. During cold-session `actualstate` or `desiredstate` hydration, the SPA
+   MUST NOT issue an unfiltered query against the complete append-only table.
+   It queries a bounded seven-day discovery window, following Azure Table
+   continuation tokens until that window is complete, and separately queries
+   `$top=1` for each previously known partition. It marks the cache loaded
+   only after both parts complete and derives the latest-by-partition view.
 5. When the requested time range is already covered by the cache, refreshes
-   fetch only rows newer than the cached watermark when possible, merge them
-   into the in-memory cache, and deduplicate rows by stable table row identity.
+   fetch only rows newer than the cached watermark when possible, exhaust all
+   continuation pages in that delta before merging or advancing the watermark,
+   and merge them into the latest-by-partition view. Normal-rendering
+   `actualstate` and `desiredstate` cache retention MUST be proportional to
+   partition count, not history-row count.
 6. When the operator widens the requested time range beyond cached historical
    coverage, the SPA fetches only the uncovered older interval(s) needed to
    satisfy the new range before rendering.
@@ -975,6 +987,21 @@ for correctness.
 8. Switching environments or otherwise resetting the active runtime environment
    clears or isolates the telemetry cache so rows from one environment do not
    leak into another.
+9. Normal-rendering latest-state queries use `$select` to request only fields
+   consumed by the SPA.
+10. If the cached latest-state watermark is more than seven days old, the next
+    refresh repeats bounded discovery plus `$top=1` queries for the union of
+    persisted and in-memory known partitions instead of issuing an unbounded
+    delta query. A failed partition-key save MUST NOT cause a previously
+    discovered offline partition to disappear during same-session rehydration.
+11. The latest-state watermark MUST represent global-query coverage, not the
+    newest row returned by a partial partition query. Known-partition and
+    supplemental `$top=1` rows newer than the completed global query MUST be
+    retained without advancing the watermark past undiscovered updates.
+12. Desired-state rendering MUST hydrate the latest desired row for every
+    discovered actual-state partition that has not already been checked,
+    including partitions first discovered during a later refresh, even when
+    that desired row is older than the seven-day discovery window.
 
 ---
 
@@ -1986,6 +2013,7 @@ storage.
 
 | Date | Author | Description |
 |------|--------|-------------|
+| 2026-12-22 | Muse | Replaced unbounded cold-session `actualstate` hydration with seven-day discovery, persisted known-partition `$top=1` lookups, latest-only cache retention, `$select`, and cached `desiredstate` latest rows. |
 | 2026-06-25 | evolve skill | Required bottom-positioned legends for Sensor Data and dashboard charts and aligned the Chart.js dependency description with both chart surfaces. |
 | 2026-06-18 | evolve skill | Tightened WEB-0706 session telemetry cache requirements to include in-flight request coalescing and aligned Dashboard, Sensor Data, and Dashboards acceptance criteria with shared cold-session fetches. |
 | 2026-06-18 | evolve skill | Added WEB-0706 session telemetry cache requirements and aligned Dashboard, Sensor Data, and Dashboards requirements with cache-backed rendering semantics. |

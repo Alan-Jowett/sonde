@@ -491,17 +491,18 @@ test('queryTable honors caller-supplied maxPages during complete pagination', as
   };
 
   try {
-    const rows = await app.queryTable('actualstate', '', { requireComplete: true, maxPages: 3 });
+    const rows = await app.queryTable('actualstate', '', { requireComplete: true, maxPages: 3, select: 'PartitionKey,RowKey' });
 
     assert.equal(rows.length, 3);
     assert.equal(urls.length, 3);
     assert.equal(new URL(urls[2]).searchParams.get('NextPartitionKey'), 'page-3');
+    assert.equal(new URL(urls[0]).searchParams.get('$select'), 'PartitionKey,RowKey');
   } finally {
     global.fetch = originalFetch;
   }
 });
 
-test('getCachedActualStateRows follows continuation tokens beyond ten pages during cold-session hydration', async () => {
+test('getCachedActualStateRows follows continuation tokens beyond ten pages during bounded cold-session discovery', async () => {
   const originalFetch = global.fetch;
   app.CONFIG.storageAccount = 'exampleacct';
   app.APP.account = { username: 'test@example.com' };
@@ -635,7 +636,7 @@ test('fetchActualStateNodes includes nodes that appear only on later continuatio
   }
 });
 
-test('actualstate delta refresh retains bounded pagination after complete cold-session hydration', async () => {
+test('actualstate delta refresh retains bounded pagination after bounded cold-session discovery', async () => {
   const originalFetch = global.fetch;
   app.CONFIG.storageAccount = 'exampleacct';
   app.APP.account = { username: 'test@example.com' };
@@ -757,6 +758,151 @@ test('getCachedActualStateRows rejects repeated continuation tokens during cold-
   } finally {
     global.fetch = originalFetch;
   }
+});
+
+test('getCachedActualStateRows uses known-partition top-1 plus bounded discovery', async () => {
+  app.CONFIG.storageAccount = 'exampleacct';
+  const nowMs = app.STATE_DISCOVERY_WINDOW_MS + 30 * 24 * 60 * 60 * 1000;
+  const scope = JSON.stringify(['', 'exampleacct']);
+  localStorage.setItem(app.KNOWN_ACTUAL_STATE_PARTITIONS_KEY, JSON.stringify({
+    [scope]: ['n:long-offline', 'g:gateway'],
+  }));
+
+  const calls = [];
+  const rows = await app.getCachedActualStateRows({
+    nowFn: () => nowMs,
+    queryTableFn: async (tableName, filter, options) => {
+      calls.push({ tableName, filter, options });
+      if (filter === "PartitionKey eq 'n:long-offline'") {
+        return [{
+          PartitionKey: 'n:long-offline',
+          RowKey: 'ffff',
+          node_id: 'LONG_OFFLINE',
+          timestamp_ms: '1000',
+        }];
+      }
+      if (filter === "PartitionKey eq 'g:gateway'") {
+        return [{
+          PartitionKey: 'g:gateway',
+          RowKey: 'ffff',
+          timestamp_ms: '1000',
+        }];
+      }
+      return [
+        {
+          PartitionKey: 'n:new-node',
+          RowKey: 'fffd',
+          node_id: 'NEW_NODE',
+          timestamp_ms: String(nowMs - 1000),
+        },
+        {
+          PartitionKey: 'n:new-node',
+          RowKey: 'fffe',
+          node_id: 'NEW_NODE',
+          timestamp_ms: String(nowMs - 2000),
+        },
+      ];
+    },
+  });
+
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every((call) => call.tableName === 'actualstate'));
+  assert.ok(calls.every((call) => call.filter !== ''));
+  assert.ok(calls.every((call) => call.options.select === app.ACTUAL_STATE_SELECT_FIELDS));
+  assert.deepEqual(
+    calls.filter((call) => call.filter.startsWith('PartitionKey eq')).map((call) => call.options.top),
+    [1, 1],
+  );
+  const discoveryCall = calls.find((call) => call.filter.startsWith('RowKey ge'));
+  assert.equal(discoveryCall.options.requireComplete, true);
+  const max = BigInt('0xffffffffffffffff');
+  const expectedDiscoveryStart = (max - BigInt(nowMs)).toString(16).padStart(16, '0');
+  const expectedDiscoveryEnd = (max - BigInt(nowMs - app.STATE_DISCOVERY_WINDOW_MS))
+    .toString(16)
+    .padStart(16, '0');
+  assert.equal(
+    discoveryCall.filter,
+    `RowKey ge '${expectedDiscoveryStart}' and RowKey le '${expectedDiscoveryEnd}~'`,
+  );
+  assert.deepEqual(
+    rows.map((row) => row.PartitionKey).sort(),
+    ['g:gateway', 'n:long-offline', 'n:new-node'],
+  );
+  assert.equal(app.SESSION_TELEMETRY_CACHE.actualState.latestByPartition.size, 3);
+  assert.deepEqual(
+    JSON.parse(localStorage.getItem(app.KNOWN_ACTUAL_STATE_PARTITIONS_KEY))[scope],
+    ['g:gateway', 'n:long-offline', 'n:new-node'],
+  );
+  assert.equal(localStorage.length, 1);
+  assert.equal(localStorage.getItem(app.KNOWN_ACTUAL_STATE_PARTITIONS_KEY).includes('LONG_OFFLINE'), false);
+});
+
+test('getCachedDesiredStateRows caches latest rows and refreshes by delta', async () => {
+  app.CONFIG.storageAccount = 'exampleacct';
+  const nowMs = app.STATE_DISCOVERY_WINDOW_MS + 30 * 24 * 60 * 60 * 1000;
+  const scope = JSON.stringify(['', 'exampleacct']);
+  localStorage.setItem(app.KNOWN_DESIRED_STATE_PARTITIONS_KEY, JSON.stringify({
+    [scope]: ['n:long-offline'],
+  }));
+
+  const calls = [];
+  let phase = 'initial';
+  const queryTableFn = async (tableName, filter, options) => {
+    calls.push({ tableName, filter, options });
+    if (phase === 'delta') {
+      return [{
+        PartitionKey: 'n:new-node',
+        RowKey: 'fffc',
+        node_id: 'NEW_NODE',
+        desired_schedule_interval_s: 120,
+        timestamp_ms: String(nowMs + 1000),
+      }];
+    }
+    if (filter === "PartitionKey eq 'n:long-offline'") {
+      return [{
+        PartitionKey: 'n:long-offline',
+        RowKey: 'ffff',
+        node_id: 'LONG_OFFLINE',
+        desired_schedule_interval_s: 900,
+        timestamp_ms: '1000',
+      }];
+    }
+    return [{
+      PartitionKey: 'n:new-node',
+      RowKey: 'fffd',
+      node_id: 'NEW_NODE',
+      desired_schedule_interval_s: 60,
+      timestamp_ms: String(nowMs - 1000),
+    }];
+  };
+
+  const first = await app.getCachedDesiredStateRows({
+    nowFn: () => nowMs,
+    queryTableFn,
+  });
+  phase = 'delta';
+  const second = await app.getCachedDesiredStateRows({
+    nowFn: () => nowMs + 2000,
+    queryTableFn,
+  });
+
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every((call) => call.tableName === 'desiredstate'));
+  assert.ok(calls.every((call) => call.filter !== ''));
+  assert.ok(calls.every((call) => call.options.select === app.DESIRED_STATE_SELECT_FIELDS));
+  assert.deepEqual(
+    first.map((row) => row.PartitionKey).sort(),
+    ['n:long-offline', 'n:new-node'],
+  );
+  assert.equal(
+    second.find((row) => row.PartitionKey === 'n:new-node').desired_schedule_interval_s,
+    120,
+  );
+  assert.equal(app.SESSION_TELEMETRY_CACHE.desiredState.latestByPartition.size, 2);
+  assert.deepEqual(
+    JSON.parse(localStorage.getItem(app.KNOWN_DESIRED_STATE_PARTITIONS_KEY))[scope],
+    ['n:long-offline', 'n:new-node'],
+  );
 });
 
 test('querySensorDataRange rejects repeated continuation tokens for complete exports', async () => {
@@ -1715,7 +1861,7 @@ test('fetchActualStateNodes reuses the session cache and discovers new nodes fro
     { partitionKey: 'n:abc123', nodeId: 'NODE_001' },
     { partitionKey: 'n:def456', nodeId: 'NODE_002' },
   ]);
-  assert.equal(filters[0], '');
+  assert.match(filters[0], /^RowKey ge '[0-9a-f]{16}' and RowKey le '[0-9a-f]{16}~'$/);
   assert.notEqual(filters[1], '');
 });
 
@@ -1745,7 +1891,8 @@ test('concurrent actualstate consumers share one in-flight cold-session query', 
   const second = app.fetchActualStateNodes(deps);
 
   await Promise.resolve();
-  assert.deepEqual(filters, ['']);
+  assert.equal(filters.length, 1);
+  assert.match(filters[0], /^RowKey ge '[0-9a-f]{16}' and RowKey le '[0-9a-f]{16}~'$/);
 
   deferred.resolve([{
     PartitionKey: 'n:abc123',
@@ -1781,7 +1928,8 @@ test('actualstate shared request registry is populated before synchronous re-ent
   const first = app.fetchActualStateNodes(deps);
 
   await Promise.resolve();
-  assert.deepEqual(filters, ['']);
+  assert.equal(filters.length, 1);
+  assert.match(filters[0], /^RowKey ge '[0-9a-f]{16}' and RowKey le '[0-9a-f]{16}~'$/);
 
   deferred.resolve([{
     PartitionKey: 'n:abc123',
@@ -1829,7 +1977,7 @@ test('concurrent actualstate delta consumers share one in-flight refresh query',
 
   await Promise.resolve();
   assert.equal(queryCount, 2);
-  assert.equal(filters[0], '');
+  assert.match(filters[0], /^RowKey ge '[0-9a-f]{16}' and RowKey le '[0-9a-f]{16}~'$/);
   assert.notEqual(filters[1], '');
 
   deferred.resolve([{
@@ -1877,8 +2025,8 @@ test('actualstate results from a previous environment are discarded after an env
 
   assert.deepEqual(await request, []);
   assert.equal(app.SESSION_TELEMETRY_CACHE.environmentName, staging.name);
-  assert.equal(app.SESSION_TELEMETRY_CACHE.actualState.rowsByKey.size, 0);
   assert.equal(app.SESSION_TELEMETRY_CACHE.actualState.latestByPartition.size, 0);
+  assert.equal(app.SESSION_TELEMETRY_CACHE.desiredState.latestByPartition.size, 0);
 });
 
 test('actualstate delta refresh returns the active environment cache after an environment switch', async () => {
@@ -1921,7 +2069,7 @@ test('actualstate delta refresh returns the active environment cache after an en
 
   assert.deepEqual(await request, []);
   assert.equal(app.SESSION_TELEMETRY_CACHE.environmentName, staging.name);
-  assert.equal(app.SESSION_TELEMETRY_CACHE.actualState.rowsByKey.size, 0);
+  assert.equal(app.SESSION_TELEMETRY_CACHE.actualState.latestByPartition.size, 0);
 });
 
 test('fetchActualStateNodes ignores fractional timestamps when advancing the delta watermark', async () => {
@@ -1950,7 +2098,7 @@ test('fetchActualStateNodes ignores fractional timestamps when advancing the del
     queryTableFn,
   });
 
-  assert.equal(filters[0], '');
+  assert.match(filters[0], /^RowKey ge '[0-9a-f]{16}' and RowKey le '[0-9a-f]{16}~'$/);
   assert.match(filters[1], /^RowKey ge '[0-9a-f]{16}' and RowKey le '[0-9a-f]{16}~'$/);
 });
 test('getCachedSensorDataRows fetches only uncovered historical intervals', async () => {
@@ -2930,7 +3078,7 @@ test('activateEnvironmentState clears session telemetry cache on environment swi
     }],
   });
 
-  assert.equal(app.SESSION_TELEMETRY_CACHE.actualState.rowsByKey.size, 1);
+  assert.equal(app.SESSION_TELEMETRY_CACHE.actualState.latestByPartition.size, 1);
   assert.equal(app.SESSION_TELEMETRY_CACHE.sensorDataByPartition.size, 1);
 
   app.activateEnvironmentState('staging', {
@@ -2941,6 +3089,6 @@ test('activateEnvironmentState clears session telemetry cache on environment swi
 
   assert.equal(app.SESSION_TELEMETRY_CACHE.environmentName, 'staging');
   assert.equal(app.SESSION_TELEMETRY_CACHE.actualState.loaded, false);
-  assert.equal(app.SESSION_TELEMETRY_CACHE.actualState.rowsByKey.size, 0);
+  assert.equal(app.SESSION_TELEMETRY_CACHE.actualState.latestByPartition.size, 0);
   assert.equal(app.SESSION_TELEMETRY_CACHE.sensorDataByPartition.size, 0);
 });

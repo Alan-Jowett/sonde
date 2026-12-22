@@ -52,7 +52,7 @@ and verifies one or more acceptance criteria.
 
 | Requirement | Test Cases |
 |-------------|------------|
-| WEB-0101 | T-WEB-0101, T-WEB-0101b, T-WEB-0101c, T-WEB-0727, T-WEB-0734 |
+| WEB-0101 | T-WEB-0101, T-WEB-0101b, T-WEB-0101c, T-WEB-0101d, T-WEB-0727, T-WEB-0734, T-WEB-0737, T-WEB-0738 |
 | WEB-0102 | T-WEB-0102, T-WEB-0102b, T-WEB-0102c |
 | WEB-0103 | T-WEB-0103, T-WEB-0103b, T-WEB-0728, T-WEB-0734 |
 | WEB-0104 | T-WEB-0104, T-WEB-0105, T-WEB-0106, T-WEB-0107, T-WEB-0108 |
@@ -62,7 +62,7 @@ and verifies one or more acceptance criteria.
 | WEB-0203 | T-WEB-0203, T-WEB-0203b |
 | WEB-0204 | T-WEB-0204, T-WEB-0204b |
 | WEB-0205 | T-WEB-0205 |
-| WEB-0206 | T-WEB-0206 |
+| WEB-0206 | T-WEB-0206, T-WEB-0206b, T-WEB-0738 |
 | WEB-0207 | T-WEB-0207, T-WEB-0207b |
 | WEB-0301 | T-WEB-0301, T-WEB-0301b |
 | WEB-0302 | T-WEB-0302 |
@@ -94,7 +94,7 @@ and verifies one or more acceptance criteria.
 | WEB-0702 | T-WEB-0704, T-WEB-0705, T-WEB-0704b, T-WEB-0704c |
 | WEB-0703 | T-WEB-0707, T-WEB-0708, T-WEB-0709, T-WEB-0710, T-WEB-0711, T-WEB-0712, T-WEB-0707b |
 | WEB-0705 | T-WEB-0723, T-WEB-0724, T-WEB-0725, T-WEB-0726, T-WEB-0802b |
-| WEB-0706 | T-WEB-0727, T-WEB-0728, T-WEB-0729, T-WEB-0730, T-WEB-0731, T-WEB-0732, T-WEB-0733, T-WEB-0734, T-WEB-0735, T-WEB-0736 |
+| WEB-0706 | T-WEB-0727, T-WEB-0728, T-WEB-0729, T-WEB-0730, T-WEB-0731, T-WEB-0732, T-WEB-0733, T-WEB-0734, T-WEB-0735, T-WEB-0736, T-WEB-0737, T-WEB-0738, T-WEB-0739 |
 | WEB-0704 | T-WEB-0716, T-WEB-0717, T-WEB-0718, T-WEB-0719, T-WEB-0720, T-WEB-0721, T-WEB-0722 |
 | WEB-0800 | T-WEB-0801, T-WEB-0802, T-WEB-0802b, T-WEB-0803, T-WEB-0804, T-WEB-0805, T-WEB-0806 |
 | WEB-0801 | T-WEB-0802 |
@@ -143,7 +143,7 @@ and verifies one or more acceptance criteria.
 | T-WEB-0101 | WEB-0101 | SPA renders node table from `actualstate` query | Manual/E2E | Planned |
 | T-WEB-0101b | WEB-0101 | Nodes sorted alphabetically by `node_id` | Manual/E2E | Planned |
 | T-WEB-0101c | WEB-0101 | Empty `actualstate` table displays "No node state found." | Manual/E2E | Planned |
-| T-WEB-0101d | WEB-0101 | Initial broad `actualstate` discovery follows Azure Table continuation tokens so a live node that appears only on a later page is still shown in the dashboard | Unit (JS) | Pass |
+| T-WEB-0101d | WEB-0101 | Initial bounded seven-day `actualstate` discovery follows Azure Table continuation tokens so a recently reporting node that appears only on a later page is still shown in the dashboard | Unit (JS) | Pass |
 | T-WEB-0102 | WEB-0102 | All ten required columns displayed | Manual/E2E | Planned |
 | T-WEB-0102b | WEB-0102 | Program hashes truncated to 8-char hex with full-hash tooltip | Manual/E2E | Planned |
 | T-WEB-0102c | WEB-0102 | "Last Seen" shows relative time (e.g., "5m ago") | Manual/E2E | Planned |
@@ -176,7 +176,7 @@ and verifies one or more acceptance criteria.
 | T-WEB-0204b | WEB-0204 | SHA-256 hash input is the UTF-8 encoding of `node_id` | Unit (JS) | Planned |
 | T-WEB-0205 | WEB-0205 | `timestamp_ms` stored as `Edm.Int64` | Integration | Planned |
 | T-WEB-0206 | WEB-0206 | Node ID field is a dropdown-only control populated from latest `actualstate` nodes; arbitrary node IDs cannot be entered or submitted | Manual/E2E | Planned |
-| T-WEB-0206b | WEB-0206 | Node dropdown discovery consumes all Azure Table continuation pages in scope before deriving options, so later-page live nodes remain selectable | Unit (JS) | Pass |
+| T-WEB-0206b | WEB-0206 | Node dropdown discovery consumes all Azure Table continuation pages in the bounded seven-day window and known-partition `$top=1` results before deriving options, so later-page recent nodes and known long-offline nodes remain selectable | Unit (JS) | Pass |
 | T-WEB-0207 | WEB-0207 | Selecting a node pre-populates Schedule and Program Hash (desired state preferred over actual state) | Manual/E2E | Planned |
 | T-WEB-0207b | WEB-0207 | Pre-populated hash not in dropdown defaults to "No program target" | Manual/E2E | Planned |
 
@@ -281,13 +281,15 @@ and verifies one or more acceptance criteria.
 | T-WEB-0728 | WEB-0706 | When the requested range is already covered, refresh fetches only rows newer than the cached watermark and merges them without duplicates | Unit (JS) | Not Started |
 | T-WEB-0729 | WEB-0706 | Expanding a requested time range fetches only the uncovered older interval and preserves already cached newer rows | Unit (JS) | Pass |
 | T-WEB-0730 | WEB-0706 | A newly reporting node whose `actualstate` row arrives after the watermark is discovered by delta refresh and becomes visible to downstream views in the same session | Integration | Not Started |
-| T-WEB-0731 | WEB-0706 | Session telemetry cache is not written to `localStorage` and is excluded from environment export/import data | Unit (JS) | Not Started |
+| T-WEB-0731 | WEB-0706 | Cached telemetry rows are not written to `localStorage` or included in environment export/import data; only environment/storage-account-scoped known partition keys may persist | Unit (JS) | Pass |
 | T-WEB-0732 | WEB-0706 | Switching environments clears or isolates session telemetry cache entries before the next environment renders | Unit (JS) | Pass |
 | T-WEB-0733 | WEB-0706 | Multiple dashboard metrics with overlapping variable sources reuse one cached `sensordata` fetch result per partition for a render/time-range context | Unit (JS) | Pass |
-| T-WEB-0734 | WEB-0706 | Dashboard cold-session node-state loads and identical dashboard auto-refresh `actualstate` reads in one environment share a single in-flight Azure Table request during hydration and during identical delta refreshes | Unit (JS) | Pass |
+| T-WEB-0734 | WEB-0706 | Dashboard cold-session node-state loads and identical dashboard auto-refresh `actualstate` reads in one environment share a single in-flight hydration operation and during identical delta refreshes | Unit (JS) | Pass |
 | T-WEB-0735 | WEB-0706 | Concurrent identical `sensordata` consumers for one partition/range/options share a single in-flight Azure Table request during cold-session fetch | Unit (JS) | Pass |
 | T-WEB-0736 | WEB-0706 | Multiple dashboard metric consumers that request the same cold-session telemetry scope before the first fetch resolves observe one shared in-flight request and receive identical results | Unit (JS) | Pass |
-| T-WEB-0737 | WEB-0706 | Cold-session broad `actualstate` hydration follows Azure Table continuation tokens to completion before marking the cache loaded and computing the latest-by-partition view | Unit (JS) | Pass |
+| T-WEB-0737 | WEB-0706 | Cold-session bounded `actualstate` discovery follows Azure Table continuation tokens to completion of the seven-day window before marking the cache loaded and computing the latest-by-partition view | Unit (JS) | Pass |
+| T-WEB-0738 | WEB-0706 | Cold-session `actualstate` hydration issues no unfiltered table query; it combines seven-day discovery with `$top=1` known-partition queries, retains only latest rows, persists only known partition keys, and uses `$select` | Unit (JS) | Pass |
+| T-WEB-0739 | WEB-0706 | Cold-session `desiredstate` hydration uses bounded discovery plus known-partition `$top=1` queries, caches only latest rows, and refreshes by watermark delta without an unfiltered table query | Unit (JS) | Pass |
 
 ### 5.8  Environment Manager
 
@@ -524,6 +526,7 @@ and verifies one or more acceptance criteria.
 
 | Date | Author | Description |
 |------|--------|-------------|
+| 2026-12-22 | Muse | Updated latest-state validation for bounded seven-day discovery, known-partition `$top=1` hydration, latest-only retention, `$select`, and cached `desiredstate` rows. |
 | 2026-06-25 | evolve skill | Added validation coverage for bottom-positioned legends on Sensor Data and dashboard charts. |
 | 2026-06-18 | evolve skill | Added WEB-0706 validation coverage for in-flight request coalescing across actualstate hydration, sensordata cold fetches, and overlapping dashboard metric consumers. |
 | 2026-06-18 | evolve skill | Added WEB-0706 session telemetry cache traceability and validation cases for reuse, delta refresh, uncovered historical backfill, environment isolation, and dashboard metric fetch deduplication. |
